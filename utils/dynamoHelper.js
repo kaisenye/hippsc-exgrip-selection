@@ -119,41 +119,90 @@ const buildFilterFromSelections = (selections = {}) => {
     };
 };
 
-// Peform DB Scan to look for EXGRIP combinations
-async function performDynamoDBScan(params) {
+// Peform DB Scan. Throws if throttling outlasts the retries, instead of
+// silently returning a partial result.
+async function performDynamoDBScan(baseParams) {
+    const params = { ...baseParams };
     let result = [];
-    let lastEvaluatedKey = null;
     let attempts = 0;
     const maxAttempts = 5;
 
-    do {
+    while (true) {
+        let scanResult;
         try {
-            if (lastEvaluatedKey) {
-                params.ExclusiveStartKey = lastEvaluatedKey;
-            }
-
-            const scanCommand = new ScanCommand(params);
-            const scanResult = await client.send(scanCommand);
-
-            const flattenedItems = scanResult.Items.map(flattenDynamoDBItem);
-            result = result.concat(flattenedItems);
-            lastEvaluatedKey = scanResult.LastEvaluatedKey;
-
-            // Reset attempts if successful
-            attempts = 0;
-
+            scanResult = await client.send(new ScanCommand(params));
         } catch (error) {
             if (error.name === 'ProvisionedThroughputExceededException' && attempts < maxAttempts) {
-                const delay = Math.pow(2, attempts) * 100; // Exponential backoff
-                await new Promise(resolve => setTimeout(resolve, delay));
+                await new Promise(resolve => setTimeout(resolve, Math.pow(2, attempts) * 100));
                 attempts++;
-            } else {
-                throw error; // If not the expected error or too many retries, rethrow
+                continue; // retry the same page
             }
+            throw error;
         }
-    } while (lastEvaluatedKey && attempts < maxAttempts);
+        attempts = 0;
+        result = result.concat(scanResult.Items.map(flattenDynamoDBItem));
+        if (!scanResult.LastEvaluatedKey) break;
+        params.ExclusiveStartKey = scanResult.LastEvaluatedKey;
+    }
 
     return result;
+}
+
+// ---- In-memory table cache ------------------------------------------------
+// The table is small and changes rarely. Scanning it once per warm instance
+// (instead of once per request) removes the slow, throttle-prone scan from
+// every click in the console.
+const CACHE_TTL_MS = 60 * 60 * 1000; // 1 hour
+let cache = { items: null, at: 0 };
+let inflight = null;
+
+function refreshTable() {
+    if (!inflight) {
+        inflight = performDynamoDBScan({ TableName: process.env.AWS_DB_TABLE_NAME })
+            .then((items) => {
+                if (!items.length) throw new Error('Table scan returned no items');
+                cache = { items, at: Date.now() };
+                return items;
+            })
+            .finally(() => { inflight = null; });
+    }
+    return inflight;
+}
+
+// Returns every item in the table. Fresh cache: instant. Stale cache: serve
+// it and refresh in the background. No cache: wait for the scan.
+async function getAllItems() {
+    if (cache.items) {
+        if (Date.now() - cache.at > CACHE_TTL_MS) {
+            refreshTable().catch((e) => console.error('Background table refresh failed:', e));
+        }
+        return cache.items;
+    }
+    return refreshTable();
+}
+
+// In-code equivalent of buildFilterFromSelections + parseLengthRange.
+const STRING_FIELDS = ['spindle', 'holderAngle', 'extensionAngle', 'toolType',
+    'thread', 'boreDiameter', 'edgeRadius', 'cuttingDiameter'];
+
+function lengthMatches(range, value) {
+    const n = Number(value);
+    if (value === undefined || value === null || value === '' || Number.isNaN(n)) return false;
+    if (range.startsWith('<=')) return n <= Number(range.slice(2));
+    if (range.includes('-')) {
+        const [start, end] = range.split('-').map(Number);
+        return n >= start && n <= end;
+    }
+    if (range.startsWith('>')) return n > Number(range.slice(1));
+    return n === Number(range);
+}
+
+function matchesSelections(item, selections = {}) {
+    for (const f of STRING_FIELDS) {
+        if (selections[f] && item[f] !== selections[f]) return false;
+    }
+    if (selections.length && !lengthMatches(String(selections.length), item.length)) return false;
+    return true;
 }
 
 
@@ -164,5 +213,8 @@ module.exports = {
     LENGTH_BUCKETS,
     bucketizeLengths,
     TOOLTYPE_SUBSPEC,
-    buildFilterFromSelections
+    buildFilterFromSelections,
+    getAllItems,
+    refreshTable,
+    matchesSelections
 };

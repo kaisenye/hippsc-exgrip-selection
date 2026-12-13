@@ -3,11 +3,15 @@ const cors = require('cors');
 const path = require('path'); // Import path module
 
 const client = require('./aws/dbClient');  // Import the DynamoDB client
-const { parseLengthRange, performDynamoDBScan, bucketizeLengths, buildFilterFromSelections } = require('./utils/dynamoHelper');
+const { bucketizeLengths, getAllItems, refreshTable, matchesSelections } = require('./utils/dynamoHelper');
 const { checkFileExistsInS3, getPresignedUrl } = require('./aws/s3Client');
 
 // Load environment variables from .env file
 require('dotenv').config(); 
+
+// Start loading the table as soon as the instance boots, so the first
+// request does not pay the whole scan on its own.
+refreshTable().catch((e) => console.error('Initial table load failed:', e));
 
 // Set up the Express app
 const app = express();
@@ -31,74 +35,18 @@ app.use(express.json());
 // POST route for processing data ("/process-data/")
 app.post('/process-data', async (req, res) => {
   try {
-    const item = req.body;
+    const item = req.body || {};
 
-    // Initialize the filter expression and expression values
-    let filterExpression = [];
-    let expressionAttributeValues = {};
-
-    // Build dynamic filter expression based on request body fields
-    if (item.spindle) {
-      filterExpression.push("spindle = :spindle");
-      expressionAttributeValues[":spindle"] = { S: item.spindle };
+    // The console always sends a spindle. Without one this would return the
+    // whole table plus S3 links for every row.
+    if (!item.spindle) {
+      return res.status(400).json({ error: 'spindle is required' });
     }
 
-    // Handle length range
-    if (item.length) {
-      const lengthFilter = parseLengthRange(item.length);
-      filterExpression.push(lengthFilter.expression);
-      Object.assign(expressionAttributeValues, lengthFilter.values);
-    }
-
-    if (item.holderAngle) {
-      filterExpression.push("holderAngle = :holderAngle");
-      expressionAttributeValues[":holderAngle"] = { S: item.holderAngle };
-    }
-
-    if (item.extensionAngle) {
-      filterExpression.push("extensionAngle = :extensionAngle");
-      expressionAttributeValues[":extensionAngle"] = { S: item.extensionAngle };
-    }
-
-    if (item.toolType) {
-      filterExpression.push("toolType = :toolType");
-      expressionAttributeValues[":toolType"] = { S: item.toolType };
-    }
-
-    if (item.thread) {
-      filterExpression.push("thread = :thread");
-      expressionAttributeValues[":thread"] = { S: item.thread };
-    }
-
-    if (item.boreDiameter) {
-      filterExpression.push("boreDiameter = :boreDiameter");
-      expressionAttributeValues[":boreDiameter"] = { S: item.boreDiameter };
-    }
-
-    if (item.edgeRadius) {
-      filterExpression.push("edgeRadius = :edgeRadius");
-      expressionAttributeValues[":edgeRadius"] = { S: item.edgeRadius };
-    }
-
-    if (item.cuttingDiameter) {
-      filterExpression.push("cuttingDiameter = :cuttingDiameter");
-      expressionAttributeValues[":cuttingDiameter"] = { S: item.cuttingDiameter };
-    }
-
-    // Join the filter expressions with AND
-    const finalFilterExpression = filterExpression.join(' AND ');
-
-    // Perform the DB scan operation
-    const params = {
-      TableName: process.env.AWS_DB_TABLE_NAME,
-      FilterExpression: finalFilterExpression,
-      ExpressionAttributeValues: expressionAttributeValues,
-      ExpressionAttributeNames: {
-        "#len": "length"  // Map the reserved keyword 'length' to '#len'
-      }
-    };
-
-    const result = await performDynamoDBScan(params); // Use await here
+    // Copy each match so the S3 URLs below never land in the shared cache.
+    const result = (await getAllItems())
+      .filter((row) => matchesSelections(row, item))
+      .map((row) => ({ ...row }));
 
     if (result.length === 0) {
       return res.status(404).json({ message: "No items found matching the criteria." });
@@ -155,29 +103,7 @@ app.post('/available-options', async (req, res) => {
       return res.status(400).json({ error: `Invalid nextField: ${nextField}` });
     }
 
-    const { filterExpression, expressionAttributeValues, usesLength } =
-      buildFilterFromSelections(selections);
-
-    const params = { TableName: process.env.AWS_DB_TABLE_NAME };
-
-    // Only attach filter pieces when there is an actual filter (empty selections
-    // on the first step must NOT pass an empty-string FilterExpression).
-    if (filterExpression) {
-      params.FilterExpression = filterExpression;
-      params.ExpressionAttributeValues = expressionAttributeValues;
-    }
-
-    // 'length' is a reserved word -> alias to #len. Only declare #len when it is
-    // actually referenced: either the filter uses length, or we project length.
-    const projectingLength = nextField === 'length';
-    if (usesLength || projectingLength) {
-      params.ExpressionAttributeNames = { '#len': 'length' };
-    }
-
-    // Project only the column we need to keep the scan payload small.
-    params.ProjectionExpression = projectingLength ? '#len' : nextField;
-
-    const items = await performDynamoDBScan(params);
+    const items = (await getAllItems()).filter((row) => matchesSelections(row, selections));
 
     let values;
     if (nextField === 'length') {
